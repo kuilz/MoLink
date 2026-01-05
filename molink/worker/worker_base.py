@@ -1,7 +1,6 @@
-from typing import Any, Dict, List, Optional, Set, Tuple, Type, Union
+from typing import Any, Dict, List
 from vllm.worker.worker_base import WorkerWrapperBase
-from vllm.utils import (enable_trace_function_call_for_thread,
-                        resolve_obj_by_qualname, update_environment_variables)
+from vllm.utils import (enable_trace_function_call_for_thread)
 from vllm.config import set_current_vllm_config
 from molink.worker.worker import MolinkWorker
 
@@ -25,3 +24,6 @@ class MolinkWorkerWrapperBase(WorkerWrapperBase):
             # To make vLLM config available during worker initialization
             self.worker = MolinkWorker(**kwargs)
             assert self.worker is not None
+
+    def init_device(self, _is_first_rank: bool, _is_last_rank: bool) -> None:
+        self.worker.init_device(_is_first_rank, _is_last_rank)

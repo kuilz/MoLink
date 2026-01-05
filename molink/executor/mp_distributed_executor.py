@@ -8,6 +8,7 @@ import grpc
 import copy
 import traceback
 import requests
+import os
 from grpc import aio
 from concurrent import futures
 from typing import Any, Awaitable, Dict, List, Optional, Set, Tuple, Union
@@ -20,34 +21,60 @@ from vllm.utils import (_run_task_with_lock, get_distributed_init_method,
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.sampler import SamplerOutput
 from vllm.distributed import get_pp_group
-from vllm.sequence import IntermediateTensors, ExecuteModelRequest
+from vllm.sequence import IntermediateTensors, ExecuteModelRequest, SequenceStage, SequenceGroupMetadata
 from molink.worker.worker_base import MolinkWorkerWrapperBase
 from molink.config import MolinkConfig
-from molink.dht.proto import comm_pb2, comm_pb2_grpc
-from molink.dht.comm_handler import CommService
-from molink.dht.dht import DHTNode, find_unbind_port, extract_ip
-from molink.dht.pipeline_manager import PipelineManager
+from molink.comm.proto import comm_pb2, comm_pb2_grpc
+from molink.comm.comm_handler import CommService
+from molink.comm.dht import DHTNode, find_unbind_port, extract_ip
+from molink.comm.pipeline_manager import PipelineManager
 import threading
 import queue
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 import multiprocessing as mp
 import molink.distributed.parallel_state as P
+from molink.utils.logger import TensorLogger
+import time
 
 mp.set_start_method('spawn', force=True)
 
 class MultiprocessingDeliver(mp.Process):
-    def __init__(self):
+    def __init__(self, enable_chunk=False):
         super().__init__()
         self.process_queue = mp.Queue(maxsize=100)
         self.channel_to_next_server = None
         self.preset_next_server = None
         self.loop = None
+        self.time_logger = TensorLogger(extract_ip())
+        
+        # 设置中间张量的传输方式
+        self.enable_chunk = enable_chunk
+        self.chunk_size = 256 * 1024
+        self.bandwidth = None
+        self.bandwidth_update_interval = 30  # 30s
+        self.bandwidth_ready = None
+        self.only_schedule = False # 默认False
+        
+        # 任务优先级管理
+        self.high_priority_queue = None
+        self.low_priority_queue = None
+        self.execution_lock = None
+        self.no_high_priority_task = None
+        
+        # 任务统计
+        self.stats = {
+            'high_priority_processed': 0,
+            'low_priority_processed': 0,
+            'errors': 0,
+            'preemptions': 0
+        }
+        
+        print(f'Enable chunk: {self.enable_chunk}')
 
     def _establish_conn_with_next_server(self, next_server):
         # will be trigger during the ever first run
         try:
-
             if self.channel_to_next_server is not None:
                 del self.channel_to_next_server
             self.channel_to_next_server = aio.insecure_channel(next_server,
@@ -55,7 +82,6 @@ class MultiprocessingDeliver(mp.Process):
                                         ('grpc.max_send_message_length', 200 * 1024 * 1024),  # 200MB
                                         ('grpc.max_receive_message_length', 200 * 1024 * 1024)  # 200MB
                                     ])
-
         except Exception as e:
             print('Encounter the following exception: {}'.format(e))
             traceback.print_exc()
@@ -70,35 +96,251 @@ class MultiprocessingDeliver(mp.Process):
                 seq_data_dict[idx] = seq_data
             execute_model_req.seq_group_metadata_list[i].seq_data = seq_data_dict
 
-        grpc_intermediate_tensors = comm_pb2.IntermediateTensors()
-        for key, tensors in intermediate_tensors.items():
-            buffer = io.BytesIO()
-            torch.save(tensors, buffer)
-            byte_data = buffer.getvalue()
-            grpc_intermediate_tensors.tensors.append(
-                comm_pb2.TensorEntry(key=key, tensor_data=byte_data)
-            )
+        tensors_buffer = io.BytesIO()
+        torch.save(intermediate_tensors, tensors_buffer)
+        grpc_intermediate_tensors = tensors_buffer.getvalue()
         
         execute_model_req.async_callback = None
-
         emq = msgspec.json.encode(execute_model_req)
         
         return emq, grpc_intermediate_tensors
 
-    async def mp_async_transmit(self, bytes_emr, grpc_intermediate_tensors, grpc_metadata, virtual_engine, next_server):
+    async def mp_async_transmit_dispatcher(self, request_stage, bytes_emr, grpc_intermediate_tensors, grpc_metadata, virtual_engine, next_server):
+        try:            
+            task = {
+                'bytes_emr': bytes_emr,
+                'grpc_intermediate_tensors': grpc_intermediate_tensors,
+                'grpc_metadata': grpc_metadata,
+                'virtual_engine': virtual_engine,
+                'next_server': next_server
+            }
+            if not self.enable_chunk or request_stage == SequenceStage.DECODE:
+                # 高优先级任务
+                await self.high_priority_queue.put(task)
+                self.no_high_priority_task.clear()
+            else:
+                # 低优先级任务
+                await self.low_priority_queue.put(task)
+                
+        except Exception as e:
+            print(f'Async transmit error: {e}')
+            traceback.print_exc()
+    
+    async def _task_scheduler(self):
+        try:
+            while True:
+                if not self.high_priority_queue.empty():
+                    task = await self.high_priority_queue.get()
+                    asyncio.create_task(self._execute_high_priority_task(task))
+                    self.high_priority_queue.task_done()
+                elif not self.low_priority_queue.empty():
+                    task = await self.low_priority_queue.get()
+                    if self.only_schedule:
+                        asyncio.create_task(self._execute_high_priority_task(task))
+                    else:
+                        asyncio.create_task(self._execute_low_priority_task(task))
+                    self.low_priority_queue.task_done()
+                else:
+                    await asyncio.sleep(0.01)
+
+        except Exception as e:
+            print(f'Task scheduler error: {e}')
+            traceback.print_exc()
+
+    async def _execute_high_priority_task(self, task):
+        try:
+            async with self.execution_lock:
+                await self._do_async_transmit_by_total(
+                    task['bytes_emr'],
+                    task['grpc_intermediate_tensors'],
+                    task['grpc_metadata'],
+                    task['virtual_engine'],
+                    task['next_server']
+                )
+            self.stats['high_priority_processed'] += 1
+            # 检查是否还有高优先级任务
+            if self.high_priority_queue.empty():
+                self.no_high_priority_task.set()
+
+        except Exception as e:
+            print(f'High priority task error: {e}')
+            self.stats['errors'] += 1
+
+    async def _execute_low_priority_task(self, task):
+        try:
+            await self._do_async_transmit_chunk_with_preemption(
+                task['bytes_emr'],
+                task['grpc_intermediate_tensors'],
+                task['grpc_metadata'],
+                task['virtual_engine'],
+                task['next_server']
+            )
+            self.stats['low_priority_processed'] += 1
+            
+        except Exception as e:
+            print(f'Low priority task error: {e}')
+            self.stats['errors'] += 1
+
+    async def _task_monitor(self):
+        if not self.enable_chunk:
+            return
+        try:
+            while True:
+                await asyncio.sleep(60)
+                print(f"任务统计: 高优先级任务处理数: {self.stats['high_priority_processed']}, "
+                    f"低优先级任务处理数: {self.stats['low_priority_processed']}, "
+                    f"错误数: {self.stats['errors']}, "
+                    f"抢占次数: {self.stats['preemptions']}")
+        except asyncio.CancelledError:
+            print("监控任务被取消")
+        except Exception as e:
+            print(f"监控任务错误: {e}")
+            traceback.print_exc()
+
+    # PushIntermediateTensorsByChunkUnary
+    async def push_intermediate_tensors_by_chunk_unary_wapper(self, stub, tensor_chunk_data, data, timestamp, batch_index):
+        # grpc只能用await，所以单独封装一层
+        try:
+            resp = await stub.PushIntermediateTensorsByChunkUnary(tensor_chunk_data)
+            if resp.res!= 1:
+                print(f"Chunk 传输错误: {resp.res}")
+            await self.time_logger.log_send(data, timestamp, "prefill", batch_index)
+        except Exception as e:
+            print(f'Async transmit error: {e}')
+            traceback.print_exc()
+            
+    # PushIntermediateTensors
+    async def push_intermediate_tensors_wapper(self, stub, grpc_request_data, data, timestamp, batch_index):
+        try:
+            resp = await stub.PushIntermediateTensors(grpc_request_data)
+            if resp.res!= 1:
+                print(f"Total 传输错误: {resp.res}")
+            await self.time_logger.log_send(data, timestamp, "decode", batch_index)
+        except Exception as e:
+            print(f'Async transmit error: {e}')
+            traceback.print_exc()
+
+    async def _do_async_transmit_chunk_with_preemption(self, bytes_emr, grpc_intermediate_tensors, grpc_metadata, virtual_engine, next_server):
+        """可被打断的分块传输方法"""
+        lock_held = False
+        try:
+            await self.execution_lock.acquire()
+            lock_held = True
+            if self.preset_next_server != next_server:
+                self._establish_conn_with_next_server(next_server)
+                self.preset_next_server = next_server
+            
+            if not self.bandwidth_ready.is_set():
+                await self.bandwidth_ready.wait()      
+            stub = comm_pb2_grpc.CommServiceStub(self.channel_to_next_server)
+            
+            grpc_metadata = json.dumps(grpc_metadata).encode('utf-8')
+            # 首先发送元数据
+            metadata = comm_pb2.TensorMetadata(
+                execute_model_request=bytes_emr,
+                grpc_metadata=grpc_metadata,
+                virtual_engine=virtual_engine
+            )
+            tensor_chunk_data = comm_pb2.TensorChunkData(metadata=metadata)
+            timestamp = time.time_ns()
+            asyncio.create_task(self.push_intermediate_tensors_by_chunk_unary_wapper(stub, tensor_chunk_data, bytes_emr, timestamp, virtual_engine))
+            # 确保任务立即开始执行
+            await asyncio.sleep(0)
+            bytes_len = len(bytes_emr) + len(grpc_metadata)
+            await asyncio.sleep(bytes_len / self.bandwidth)
+            # 然后发送张量分块
+            byte_data = grpc_intermediate_tensors
+            chunk_id = 0
+            start = 0
+            end = -1
+            while end < len(byte_data):
+                # 检查是否有高优先级任务
+                if not self.no_high_priority_task.is_set():
+                    # 如果有高优先级任务，则释放锁
+                    if lock_held:
+                        self.execution_lock.release()
+                        lock_held = False
+                    self.stats['preemptions'] += 1
+                    # 等待所有高优先级任务完成
+                    await self.no_high_priority_task.wait()
+                    await self.execution_lock.acquire()
+                    lock_held = True
+                # 分块传输
+                chunk_size = self.get_adaptivate_chunk_size()
+                chunk_size = min(chunk_size, len(byte_data) - start)
+                end = start + chunk_size
+                chunk_data = byte_data[start:end]
+                chunk = comm_pb2.TensorChunk(
+                    chunk_id=chunk_id,
+                    chunk_data=chunk_data,
+                    is_last=end == len(byte_data),
+                    virtual_engine=virtual_engine
+                )
+                tensor_chunk_data = comm_pb2.TensorChunkData(chunk=chunk)
+                timestamp = time.time_ns()
+                asyncio.create_task(self.push_intermediate_tensors_by_chunk_unary_wapper(stub, tensor_chunk_data, chunk_data, timestamp, virtual_engine))    
+                # 确保任务立即开始执行
+                await asyncio.sleep(0)
+                await asyncio.sleep(chunk_size / self.bandwidth)
+                chunk_id += 1
+                start = end
+        except asyncio.CancelledError:
+            # 处理任务取消的情况
+            print("任务被取消")
+        except Exception as e:
+            print(f'Async transmit error: {e}')
+            traceback.print_exc()
+            self.stats['errors'] += 1
+        finally:
+            if lock_held and self.execution_lock.locked():
+                self.execution_lock.release()
+
+    async def _do_async_transmit_by_total(self, bytes_emr, grpc_intermediate_tensors, grpc_metadata, virtual_engine, next_server):
         try:
             if self.preset_next_server != next_server:
                 self._establish_conn_with_next_server(next_server)
                 self.preset_next_server = next_server
+            if not self.bandwidth_ready.is_set():
+                await self.bandwidth_ready.wait()
+            grpc_metadata=json.dumps(grpc_metadata).encode('utf-8')
             grpc_request_data = comm_pb2.GrpcRequestData(
                 execute_model_request=bytes_emr,
                 intermediate_tensors=grpc_intermediate_tensors,
-                grpc_metadata=json.dumps(grpc_metadata).encode('utf-8'),
+                grpc_metadata=grpc_metadata,
                 virtual_engine=virtual_engine
             )
             stub = comm_pb2_grpc.CommServiceStub(self.channel_to_next_server)
-            await stub.PushIntermediateTensors(grpc_request_data)
+            timestamp = time.time_ns()
+            asyncio.create_task(self.push_intermediate_tensors_wapper(stub, grpc_request_data, grpc_intermediate_tensors, timestamp, virtual_engine))
+            # 确保任务立即开始执行
+            await asyncio.sleep(0)
+            bytes_len = len(bytes_emr) + len(grpc_intermediate_tensors) + len(grpc_metadata)
+            await asyncio.sleep(bytes_len / self.bandwidth)
             
+        except Exception as e:
+            print(f'Async transmit error: {e}')
+            traceback.print_exc()
+            self.stats['errors'] += 1
+
+    async def async_transmit_total(self, request_stage, bytes_emr, grpc_intermediate_tensors, grpc_metadata, virtual_engine, next_server):
+        try:
+            if self.preset_next_server != next_server:
+                self._establish_conn_with_next_server(next_server)
+                self.preset_next_server = next_server
+            grpc_metadata=json.dumps(grpc_metadata).encode('utf-8')
+            grpc_request_data = comm_pb2.GrpcRequestData(
+                execute_model_request=bytes_emr,
+                intermediate_tensors=grpc_intermediate_tensors,
+                grpc_metadata=grpc_metadata,
+                virtual_engine=virtual_engine
+            )
+            stub = comm_pb2_grpc.CommServiceStub(self.channel_to_next_server)
+            timestamp = time.time_ns()
+            resp = await stub.PushIntermediateTensors(grpc_request_data)
+            if resp.res!= 1:
+                print(f"Total 传输错误: {resp.res}")
+            req_stage = "prefill" if request_stage == SequenceStage.PREFILL else "decode"
+            await self.time_logger.log_send(grpc_intermediate_tensors, timestamp, req_stage, virtual_engine)
         except Exception as e:
             print(f'Async transmit error: {e}')
             traceback.print_exc()
@@ -126,13 +368,19 @@ class MultiprocessingDeliver(mp.Process):
                     None, 
                     self.process_queue.get
                 )
-
+                # 分析请求类型
+                request_stage = self.get_request_stage(execute_model_req)
                 if push_type == 'next':
                     bytes_emr, grpc_intermediate_tensors = self.mp_serialize_intermediate_tensors(intermediate_tensors_or_sampler_outputs,\
                                                                                                 execute_model_req)
-                    asyncio.create_task(
-                        self.mp_async_transmit(bytes_emr, grpc_intermediate_tensors, grpc_metadata, virtual_engine, next_server)
-                    )
+                    if self.enable_chunk:
+                        asyncio.create_task(
+                            self.mp_async_transmit_dispatcher(request_stage, bytes_emr, grpc_intermediate_tensors, grpc_metadata, virtual_engine, next_server)
+                        )
+                    else:
+                        asyncio.create_task(
+                            self.async_transmit_total(request_stage, bytes_emr, grpc_intermediate_tensors, grpc_metadata, virtual_engine, next_server)
+                        )
                     del intermediate_tensors_or_sampler_outputs, grpc_intermediate_tensors
 
                 elif push_type == 'head':
@@ -145,22 +393,129 @@ class MultiprocessingDeliver(mp.Process):
             print('Encounter the following exception: {}'.format(e))
             traceback.print_exc()
 
+    async def _bandwidth_monitor(self):
+        try:
+            # 轮询，直至建立连接
+            while self.channel_to_next_server is None:
+                await asyncio.sleep(1)
+            # exponential moving average factor
+            alpha = 0.3
+            print("Bandwidth monitor started")
+            # 第一次探测不能加锁
+            try:
+                stub = comm_pb2_grpc.CommServiceStub(self.channel_to_next_server)
+                # 预热
+                tmp_data = os.urandom(8 * 1024 * 1024)
+                await self._probe_unary_wrapper(stub, tmp_data)
+                measured_bw = await self._probe_bandwidth(stub)
+                if measured_bw is not None:
+                    self.bandwidth = measured_bw
+                    self.bandwidth_ready.set()
+                    print(f"Initialize bandwidth {self.bandwidth/1024/1024*8:.2f} Mbps")
+            except Exception as e:
+                print(f"Bandwidth probe failed: {e}")
+            
+            while True:
+                await asyncio.sleep(self.bandwidth_update_interval)
+                async with self.execution_lock:
+                    try:
+                        stub = comm_pb2_grpc.CommServiceStub(self.channel_to_next_server)
+                        measured_bw = await self._probe_bandwidth(stub)
+                        if measured_bw is not None:
+                            if self.bandwidth is None:
+                                self.bandwidth = measured_bw
+                            else:
+                                self.bandwidth = alpha * measured_bw + (1 - alpha) * self.bandwidth
+                        print(f"Update banwidth {self.bandwidth/1024/1024*8:.2f} Mbps with current_bandwidth {measured_bw/1024/1024*8:.2f} Mbps")               
+                    except Exception as e:
+                        print(f"Bandwidth probe failed: {e}")
+                    
+        except asyncio.CancelledError:
+            print("Bandwidth monitor cancelled")
+        except Exception as e:
+            print(f"Bandwidth monitor error: {e}")
+            traceback.print_exc()
+
+    async def _probe_unary_wrapper(self, stub, data):
+        req = comm_pb2.ProbeData(data=data)
+        await stub.Probe(req)
+
+    async def _probe_bandwidth(self, stub):
+        small_size = 16 * 1024 * 1024
+        large_size = 128 * 1024 * 1024
+        if self.bandwidth is not None:
+            small_size = 0.1 * self.bandwidth
+            large_size = self.bandwidth
+        small_payload = os.urandom(int(small_size))
+        large_payload = os.urandom(int(large_size))
+        t1_start = time.time()
+        await self._probe_unary_wrapper(stub, small_payload)
+        t1_end = time.time()
+        t_small = t1_end - t1_start
+        t2_start = time.time()
+        await self._probe_unary_wrapper(stub, large_payload)
+        t2_end = time.time()
+        t_large = t2_end - t2_start
+        size_diff = len(large_payload) - len(small_payload)
+        time_diff = t_large - t_small
+        print(f'size_diff {size_diff}')
+        print(f't_small {t_small} t_large {t_large} time_diff {time_diff}')
+        if time_diff > 0:
+            return size_diff / time_diff
+        print("ERROR: Fail to measure bandwidth")
+        return None
+
     def mp_deliver_loop(self):
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         
+        # 初始化调度器相关的队列和锁
+        self.high_priority_queue = asyncio.Queue()
+        self.low_priority_queue = asyncio.Queue()
+        self.execution_lock = asyncio.Lock()
+        self.no_high_priority_task = asyncio.Event()
+        self.no_high_priority_task.set()
+        self.bandwidth_ready = asyncio.Event()
+        self.bandwidth_ready.clear()
+        
         consumer_task = self.loop.create_task(self._async_queue_consumer())
+        # 添加调度器和监控任务
+        scheduler_task = self.loop.create_task(self._task_scheduler())
+        monitor_task = self.loop.create_task(self._task_monitor())
+        bandwidth_monitor_task = self.loop.create_task(self._bandwidth_monitor())
         
         try:
             self.loop.run_forever()
         except KeyboardInterrupt:
             pass
         finally:
+            # 取消所有任务并关闭事件循环
             consumer_task.cancel()
+            scheduler_task.cancel()
+            monitor_task.cancel()
+            bandwidth_monitor_task.cancel()
             self.loop.close()
 
     def run(self):
         self.mp_deliver_loop()
+    
+    def get_adaptivate_chunk_size(self):
+        # 暂时使用fixed chunk size
+        return self.chunk_size
+    
+    def get_request_stage(self, execute_model_req: ExecuteModelRequest):
+        stage = None
+        for seq_group in execute_model_req.seq_group_metadata_list:
+            if isinstance(seq_group, SequenceGroupMetadata):
+                for seq_id, seq_data in seq_group.seq_data.items():
+                    if seq_data.get_num_computed_tokens()!= 0:
+                        stage = SequenceStage.DECODE
+                    else:
+                        stage = SequenceStage.PREFILL
+                    break
+            if stage is not None:
+                return stage
+        return SequenceStage.DECODE
 
 
 class MolinkMultiprocessingDistributedExecutor(MultiprocessingDistributedExecutor):
@@ -176,7 +531,6 @@ class MolinkMultiprocessingDistributedExecutor(MultiprocessingDistributedExecuto
         self.cache_config = vllm_config.cache_config
         self.lora_config = vllm_config.lora_config
         self.load_config = vllm_config.load_config
-        self.parallel_config = vllm_config.parallel_config
         self.scheduler_config = vllm_config.scheduler_config
         self.device_config = vllm_config.device_config
         self.speculative_config = vllm_config.speculative_config
@@ -193,6 +547,7 @@ class MolinkMultiprocessingDistributedExecutor(MultiprocessingDistributedExecuto
         self.preset_server_list = []
         self.stub_list = []
         self.use_dht = False
+        self.max_batch_num = 10
 
         self._init_executor()
 
@@ -248,6 +603,7 @@ class MolinkMultiprocessingDistributedExecutor(MultiprocessingDistributedExecuto
         all_kwargs = []
         distributed_init_method = get_distributed_init_method(
             get_ip(), get_open_port())
+        self.vllm_config.parallel_config.distributed_executor_backend = 'mp'
         for i in range(world_size):
             local_rank = i
             rank = i
@@ -278,7 +634,7 @@ class MolinkMultiprocessingDistributedExecutor(MultiprocessingDistributedExecuto
 
 
 
-        self.comm_handler = CommService(self.parallel_config.pipeline_parallel_size, self)
+        self.comm_handler = CommService(self.max_batch_num, self)
         self.grpc_server = aio.server(futures.ThreadPoolExecutor(max_workers=10),
                                             options=[
                                                 ('grpc.max_send_message_length', 200 * 1024 * 1024),  # 200MB
@@ -325,7 +681,7 @@ class MolinkMultiprocessingDistributedExecutor(MultiprocessingDistributedExecuto
 
         self.grpc_server.add_insecure_port('[::]:{}'.format(port))
         asyncio.create_task(self._start_grpc_server())
-        self.mp_deliver = MultiprocessingDeliver()
+        self.mp_deliver = MultiprocessingDeliver(self.pipeline_config.enable_chunked_transmission)
         self.mp_deliver.start()
         
     async def _start_grpc_server(self):
@@ -460,6 +816,10 @@ class MolinkMultiprocessingDistributedExecutor(MultiprocessingDistributedExecuto
         except Exception as e:
             print(f'Exception in executing_head_server: {e}')
             traceback.print_exc()
+
+    async def stop_remote_worker_execution_loop_async(self) -> None:
+        """Releases parallel workers from model loop."""
+        return
 
 async def call_stub(stub, trigger_request):
     return await stub.ExecutingWorkerStep(trigger_request)

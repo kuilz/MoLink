@@ -5,21 +5,18 @@ import os
 import glob
 from torch import nn
 from vllm.logger import init_logger
-from vllm.model_executor.model_loader.utils import (ParamMapping,
-                                                    set_default_torch_dtype)
+from vllm.model_executor.model_loader.utils import (set_default_torch_dtype)
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizeMethodBase)
-from vllm.config import (LoadConfig, LoadFormat, ModelConfig, ParallelConfig,
+from vllm.config import (LoadConfig, LoadFormat,
                          VllmConfig, set_current_vllm_config)
 from vllm.model_executor.model_loader.weight_utils import (
-    download_safetensors_index_file_from_hf, download_weights_from_hf,
-    filter_duplicate_safetensors_files, filter_files_not_needed_for_inference,
-    get_gguf_extra_tensor_names, gguf_quant_weights_iterator,
-    initialize_dummy_weights, np_cache_weights_iterator, pt_weights_iterator,
-    runai_safetensors_weights_iterator, safetensors_weights_iterator)
-from vllm.model_executor.model_loader.loader import (DefaultModelLoader, DummyModelLoader, TensorizerLoader, ShardedStateLoader, 
+    get_gguf_extra_tensor_names, initialize_dummy_weights)
+from vllm.model_executor.model_loader import (DefaultModelLoader, DummyModelLoader, TensorizerLoader, ShardedStateLoader, 
                                                      BitsAndBytesModelLoader, GGUFModelLoader, RunaiModelStreamerLoader,
-                                                     BaseModelLoader, device_loading_context)
+                                                     BaseModelLoader)
+
+from vllm.model_executor.model_loader.utils import device_loading_context
 
 from .utils import get_model_architecture
 
@@ -82,7 +79,7 @@ class MolinkDefaultModelLoader(DefaultModelLoader):
 
             weights_to_load = {name for name, _ in model.named_parameters()}
             loaded_weights = model.load_weights(
-                self._get_all_weights(model_config, model))
+                self.get_all_weights(model_config, model))
             # We only enable strict check for non-quantized models
             # that have loaded weights tracking currently.
             if model_config.quantization is None and loaded_weights is not None:

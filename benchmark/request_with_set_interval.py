@@ -25,7 +25,7 @@ def start_requests_concurrently(batch_size, interval):
     headers = {"Content-Type": "application/json"}
     data = {
         "prompt": "San Francisco is a",
-        "max_tokens": 30,
+        "max_tokens": 10,
         "temperature": 0
     }
     request_count = 0

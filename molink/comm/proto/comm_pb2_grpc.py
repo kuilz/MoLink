@@ -5,7 +5,7 @@ import warnings
 
 from . import comm_pb2 as comm__pb2
 
-GRPC_GENERATED_VERSION = '1.70.0'
+GRPC_GENERATED_VERSION = '1.71.0'
 GRPC_VERSION = grpc.__version__
 _version_not_supported = False
 
@@ -39,6 +39,16 @@ class CommServiceStub(object):
                 request_serializer=comm__pb2.GrpcRequestData.SerializeToString,
                 response_deserializer=comm__pb2.GrpcResponseData.FromString,
                 _registered_method=True)
+        self.PushIntermediateTensorsByChunk = channel.stream_stream(
+                '/CommService/PushIntermediateTensorsByChunk',
+                request_serializer=comm__pb2.TensorChunkData.SerializeToString,
+                response_deserializer=comm__pb2.GrpcResponseData.FromString,
+                _registered_method=True)
+        self.PushIntermediateTensorsByChunkUnary = channel.unary_unary(
+                '/CommService/PushIntermediateTensorsByChunkUnary',
+                request_serializer=comm__pb2.TensorChunkData.SerializeToString,
+                response_deserializer=comm__pb2.GrpcResponseData.FromString,
+                _registered_method=True)
         self.PushSamplerOutput = channel.unary_unary(
                 '/CommService/PushSamplerOutput',
                 request_serializer=comm__pb2.SamplerOutput.SerializeToString,
@@ -54,12 +64,29 @@ class CommServiceStub(object):
                 request_serializer=comm__pb2.NodeInfo.SerializeToString,
                 response_deserializer=comm__pb2.GrpcResponseData.FromString,
                 _registered_method=True)
+        self.Probe = channel.unary_unary(
+                '/CommService/Probe',
+                request_serializer=comm__pb2.ProbeData.SerializeToString,
+                response_deserializer=comm__pb2.GrpcResponseData.FromString,
+                _registered_method=True)
 
 
 class CommServiceServicer(object):
     """Missing associated documentation comment in .proto file."""
 
     def PushIntermediateTensors(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def PushIntermediateTensorsByChunk(self, request_iterator, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def PushIntermediateTensorsByChunkUnary(self, request, context):
         """Missing associated documentation comment in .proto file."""
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -83,12 +110,28 @@ class CommServiceServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def Probe(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_CommServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
             'PushIntermediateTensors': grpc.unary_unary_rpc_method_handler(
                     servicer.PushIntermediateTensors,
                     request_deserializer=comm__pb2.GrpcRequestData.FromString,
+                    response_serializer=comm__pb2.GrpcResponseData.SerializeToString,
+            ),
+            'PushIntermediateTensorsByChunk': grpc.stream_stream_rpc_method_handler(
+                    servicer.PushIntermediateTensorsByChunk,
+                    request_deserializer=comm__pb2.TensorChunkData.FromString,
+                    response_serializer=comm__pb2.GrpcResponseData.SerializeToString,
+            ),
+            'PushIntermediateTensorsByChunkUnary': grpc.unary_unary_rpc_method_handler(
+                    servicer.PushIntermediateTensorsByChunkUnary,
+                    request_deserializer=comm__pb2.TensorChunkData.FromString,
                     response_serializer=comm__pb2.GrpcResponseData.SerializeToString,
             ),
             'PushSamplerOutput': grpc.unary_unary_rpc_method_handler(
@@ -104,6 +147,11 @@ def add_CommServiceServicer_to_server(servicer, server):
             'JoinPipeline': grpc.unary_unary_rpc_method_handler(
                     servicer.JoinPipeline,
                     request_deserializer=comm__pb2.NodeInfo.FromString,
+                    response_serializer=comm__pb2.GrpcResponseData.SerializeToString,
+            ),
+            'Probe': grpc.unary_unary_rpc_method_handler(
+                    servicer.Probe,
+                    request_deserializer=comm__pb2.ProbeData.FromString,
                     response_serializer=comm__pb2.GrpcResponseData.SerializeToString,
             ),
     }
@@ -133,6 +181,60 @@ class CommService(object):
             target,
             '/CommService/PushIntermediateTensors',
             comm__pb2.GrpcRequestData.SerializeToString,
+            comm__pb2.GrpcResponseData.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def PushIntermediateTensorsByChunk(request_iterator,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.stream_stream(
+            request_iterator,
+            target,
+            '/CommService/PushIntermediateTensorsByChunk',
+            comm__pb2.TensorChunkData.SerializeToString,
+            comm__pb2.GrpcResponseData.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def PushIntermediateTensorsByChunkUnary(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/CommService/PushIntermediateTensorsByChunkUnary',
+            comm__pb2.TensorChunkData.SerializeToString,
             comm__pb2.GrpcResponseData.FromString,
             options,
             channel_credentials,
@@ -214,6 +316,33 @@ class CommService(object):
             target,
             '/CommService/JoinPipeline',
             comm__pb2.NodeInfo.SerializeToString,
+            comm__pb2.GrpcResponseData.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def Probe(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/CommService/Probe',
+            comm__pb2.ProbeData.SerializeToString,
             comm__pb2.GrpcResponseData.FromString,
             options,
             channel_credentials,
